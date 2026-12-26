@@ -551,23 +551,20 @@ canvas{display:block;max-width:100%;cursor:crosshair}
 
   // 計算結果をメールやExcelに貼れる文章にする。入力値は丸めず、判定値は画面と同じ小数1桁で出す
   function resultText(){
-    var n=parseInt(nSel.value,10), name=document.getElementById('recName').value.trim();
+    var n=parseInt(nSel.value,10);
     var full=function(v){return v.toLocaleString('ja-JP',{maximumFractionDigits:3});};
-    var t=['ミライエ設置位置計算（配置方法2）'];
-    if(name)t.push('案件名：'+name);
-    t.push('設置数：一方向 '+n+' 箇所');
+    var t=[];
     [['x','Lx','Gx','X'],['y','Ly','Gy','Y']].forEach(function(c){
       var L=num(c[1]), G=num(c[2]), sum=0, ms=[], i, v;
       for(i=1;i<=n;i++){v=parseFloat(vals[c[0]]['m'+i]);if(!isNaN(v)){sum+=v;ms.push('M'+i+' = '+full(v));}}
-      t.push('');
+      if(t.length)t.push('');
       if(L===null||L<=0||G===null||ms.length<n){t.push('【'+c[3]+'方向】未入力の項目があるため判定なし');return;}
       var left=Math.abs(sum-G*n), right=L/3, ok=left<=right;
       t.push('【'+c[3]+'方向】'+(ok?'〇 適合':'× 不適合'),
         '建物全長 L = '+full(L)+' mm',
         '重心位置寸法 G = '+full(G)+' mm',
         '設置寸法 '+ms.join(' ／ ')+' mm',
-        '|ΣM − G×n| = '+fmt(left)+' mm '+(ok?'≦':'＞')+' L/3 = '+fmt(right)+' mm（'
-          +(ok?'余裕 '+fmt(right-left):'超過 '+fmt(left-right))+' mm）');
+        '|ΣM − G×n| = '+fmt(left)+' mm '+(ok?'≦':'＞')+' L/3 = '+fmt(right)+' mm');
     });
     return t.join('\n');
   }
