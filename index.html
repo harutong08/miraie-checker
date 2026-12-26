@@ -317,6 +317,43 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     </p>
   </section>
 
+  <section class="card" id="wallCard" style="display:none">
+    <style>
+      .wl-fig{border:1px solid var(--rule);border-radius:6px;overflow:auto;background:#fff;line-height:0}
+      .wl-fig canvas{display:block;max-width:100%;cursor:pointer}
+      .wl-leg{display:flex;flex-wrap:wrap;gap:6px 16px;margin:10px 0 0;font-size:12px;color:var(--muted)}
+      .wl-leg i{display:inline-block;width:18px;height:8px;margin-right:6px;border:2px solid;vertical-align:middle}
+      .wl-opt{display:flex;flex-wrap:wrap;gap:8px 18px;margin:14px 0 4px;font-size:13px}
+      .wl-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px;margin-top:14px}
+      .wl-cols h3{font-size:14px;margin:0 0 8px}
+      .wl-row{display:block;width:100%;text-align:left;font:inherit;font-size:13px;color:inherit;background:#FCFDFC;border:1px solid var(--rule);border-radius:6px;padding:9px 11px;margin:0 0 6px;cursor:pointer}
+      .wl-row[aria-pressed=true]{border-color:var(--blue);background:var(--blue-bg)}
+      .wl-row b{font-weight:600}.wl-row span{float:right}
+      .wl-cur{font-size:12.5px;color:var(--muted);margin:0 0 8px}
+      .wl-warn{background:var(--ng-bg);color:var(--ng);border-radius:6px;padding:10px 12px;font-size:13px;margin:0 0 12px}
+    </style>
+    <h2>壁の認識と配置の提案<span class="tag">テスト版</span></h2>
+    <p class="wl-warn" id="wlWarn" style="display:none"></p>
+    <div class="wl-fig"><canvas id="wlCv"></canvas></div>
+    <div class="wl-leg">
+      <span><i style="border-color:#1C8A3A"></i>候補の壁</span>
+      <span><i style="border-color:#C2187A"></i>図面のミライエ（M）</span>
+      <span><i style="border-color:#D9730D"></i>筋かい等（SK2・SX2）</span>
+      <span><i style="border-color:#9AA3AB"></i>外周・除外した壁</span>
+      <span><i style="border-color:#1557C0;background:#1557C0"></i>提案の位置</span>
+    </div>
+    <div class="wl-opt">
+      <label><input type="checkbox" id="wlBrace"> 筋かい等の壁も候補に入れる</label>
+      <span style="color:var(--muted)">図の壁をクリックすると、候補に入れる／外すを切り替えます</span>
+    </div>
+    <div class="wl-cols" id="wlCols"></div>
+    <button class="btn" id="wlApply" type="button">選んだ配置を計算欄に入れる</button>
+    <p class="hint">
+      候補は、認識した壁のうち長さ910mmの区間です。その中から設置数ぶんを選び、|ΣM − G×n| が小さい順に並べています（同じ値なら壁どうしが離れているほう）。<br>
+      壁の向きと位置だけで選んでいます。設備・配管・開口・下地、上下階の条件は見ていないので、必ず設計者が確認してください。
+    </p>
+  </section>
+
   <div class="split">
     <section class="card">
       <h2><span class="axis">X</span>X方向</h2>
@@ -730,6 +767,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
   function load(src){
     var im=new Image();
     im.onload=function(){
+      if(window.onMiraieClear)window.onMiraieClear();   // 前の図面の壁と提案を消す
       img=im; geo={rect:null,cg:null,mx:[],my:[]}; calib=[]; mode='rect';
       var maxW=Math.min(640,document.querySelector('.wrap').clientWidth-50);
       view=Math.min(1,maxW/im.width);
@@ -1114,6 +1152,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     stage.style.display='none'; drop.style.display='block';
     document.getElementById('ocrBox').innerHTML='';
     window.MIRAIE.clear();
+    if(window.onMiraieClear)window.onMiraieClear();
   };
 
   // 読み取り結果と割り当てから、計算欄に値を流し込む
@@ -1170,6 +1209,11 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     window.MIRAIE.apply(d,!silent);
     var dp=document.getElementById('diagPre');
     if(dp)dp.textContent=diagText();
+    // 壁の認識と提案（下の別スクリプト）。ここで失敗しても寸法の読み取り結果には影響させない
+    if(window.onMiraieDims)try{
+      window.onMiraieDims({img:img,data:fullData,grid:gridFit,dims:d,
+        box:{x0:ay0,y0:ax0,x1:R.x+R.w,y1:R.y+R.h}});
+    }catch(e){ window.onMiraieClear(); if(window.console)console.warn('壁の認識に失敗:',e); }
   }
   document.getElementById('apply').onclick=function(){applyDims(false);};
 
@@ -2016,6 +2060,354 @@ canvas{display:block;max-width:100%;cursor:crosshair}
   };
 
   load(); render();
+})();
+</script>
+<script>
+// 図面画像から壁を見つけ、ミライエの設置位置を提案する（テスト版）。
+// DOM に依存しない純粋な計算だけを置く。ブラウザと node の両方から使う。
+(function(root){
+  'use strict';
+
+  // 壁の厚みや探索幅は、画素ではなくモジュール(910mm)に対する比で持つ
+  var BAR_MIN_THICK=0.10, BAR_MAX_THICK=0.24;
+  var WALL_REACH=0.17;      // 壁芯から灰色の仕上げ線までの最大距離
+  var CORE=[0.14,0.86];     // 柱の記号を避けて壁の中ほどだけを見る
+
+  function detectWalls(im,grid,box){
+    var W=im.w,H=im.h,D=im.data,n=W*H,i;
+    var pitch=(grid.x.p+grid.y.p)/2;
+    var black=new Uint8Array(n), solid=new Uint8Array(n), gray=new Uint8Array(n),
+        dia=new Uint8Array(n), pale=new Uint8Array(n), yellow=new Uint8Array(n), line=new Uint8Array(n), ring=new Uint8Array(n);
+    for(i=0;i<n;i++){
+      var r=D[i*4],g=D[i*4+1],b=D[i*4+2],mx=Math.max(r,g,b),mn=Math.min(r,g,b);
+      var navy=r<70&&g<70&&b>90&&b<215, cyan=b>150&&b-r>90&&g>150, teal=r<60&&g>90&&g<170&&b>90&&b<170;
+      if(mx<70)black[i]=1;
+      if(mx-mn<26&&mn>=60&&mx<=128)dia[i]=1;
+      if(mx-mn<26&&mn>=85&&mx<=165)gray[i]=1;
+      if(mx<70||navy)solid[i]=1;
+      if((r>90&&r-g>35&&r-b>35)||(b>200&&b-r>60&&b-g>60))ring[i]=1;   // 重心まわりの赤・青の円
+      if(navy||cyan||teal||ring[i])line[i]=1;       // 通り芯の線。壁に重なるので判定から外す
+      if(mn>=243)pale[i]=1;
+      if(r>165&&g>165&&b<110)yellow[i]=1;
+    }
+    function at(m,x,y){return x>=0&&y>=0&&x<W&&y<H&&m[y*W+x];}
+    function snap(px,ax){return Math.round((px-grid[ax].o)/grid[ax].p*4)/4;}
+    function toPx(q,ax){return grid[ax].o+q*grid[ax].p;}
+
+    var walls=[];
+
+    // 線 l（格子番号）に沿った a0..a1 の区間を、壁芯からの距離ごとに集計する
+    function profile(dir,l,a0,a1,reach){
+      var bc=toPx(l,dir==='h'?'y':'x'), al=dir==='h'?'x':'y';
+      var from=Math.round(toPx(a0,al)), to=Math.round(toPx(a1,al)), R=Math.ceil(pitch*reach), out=[];
+      for(var o=-R;o<=R;o++){
+        var b=Math.round(bc)+o, c={s:0,q:0,k:0,g:0,p:0,y:0,t:0,u:0}, len=to-from+1;
+        for(var a=from;a<=to;a++){
+          var x=dir==='h'?a:b, y=dir==='h'?b:a;
+          if(x<0||y<0||x>=W||y>=H)continue;
+          var m=y*W+x;
+          if(yellow[m])c.y++;
+          if(ring[m]){c.u++;continue;}
+          if(solid[m])c.q++;
+          if(solid[m]||dia[m])c.s++;
+          if(black[m])c.k++;
+          if(line[m])continue;
+          c.t++; if(gray[m])c.g++; if(pale[m])c.p++;
+        }
+        var seen=Math.max(1,len-c.u), enough=seen>=len*0.5;
+        out.push({o:o,hid:!enough,s:enough?c.s/seen:0,q:enough?c.q/seen:0,k:enough?c.k/seen:0,y:c.y/len,g:c.t>=len*0.25?c.g/c.t:-1,p:c.t>=len*0.25?c.p/c.t:-1});
+      }
+      return out;
+    }
+
+    // 外形：黄色い帯（外部面材）は外壁の外側に描かれる。列・行ごとに帯を探し、
+    // いちばん手前の帯の内側と、いちばん奥の帯の内側を外壁の位置とする
+    function envelope(dir){
+      var al=dir==='h'?'x':'y', cr=dir==='h'?'y':'x', OFF=0.19;   // 壁芯から帯の中心までの距離
+      var A0=snap(dir==='h'?box.x0:box.y0,al), A1=snap(dir==='h'?box.x1:box.y1,al);
+      var B0=snap(dir==='h'?box.y0:box.x0,cr), B1=snap(dir==='h'?box.y1:box.x1,cr), lo=[],hi=[],one=[];
+      for(var a=A0;a<A1-1e-6;a+=0.25){
+        var c0=Math.round(toPx(a+0.04,al)), c1=Math.round(toPx(a+0.21,al)), bands=[], st=null;
+        for(var q=Math.round(toPx(B0-0.45,cr));q<=toPx(B1+0.45,cr)+1;q++){
+          var c=0; for(var k=c0;k<=c1;k++)if(dir==='h'?at(yellow,k,q):at(yellow,q,k))c++;
+          var on=c>=(c1-c0+1)*0.8;
+          if(on&&st===null)st=q;
+          if(!on&&st!==null){ bands.push(((st+q-1)/2-grid[cr].o)/grid[cr].p); st=null; }
+        }
+        if(bands.length>=2){ lo.push(bands[0]+OFF); hi.push(bands[bands.length-1]-OFF); one.push(null); }
+        else { lo.push(null); hi.push(null); one.push(bands.length?bands[0]:null); }
+      }
+      // 帯が1本しか無い列は、近くの列の外壁位置に合うほうへ振り分ける
+      var lo2=lo.slice(), hi2=hi.slice();
+      one.forEach(function(v,i){
+        if(v===null)return;
+        function far(arr,x){ var m=99; for(var d=1;d<arr.length;d++)[i-d,i+d].forEach(function(j){ if(j>=0&&j<arr.length&&arr[j]!==null)m=Math.min(m,Math.abs(arr[j]-x)+d*0.01); }); return m; }
+        var dl=far(lo,v+OFF), dh=far(hi,v-OFF);
+        if(dl<0.4||dh<0.4){ if(dl<dh)lo2[i]=v+OFF; else hi2[i]=v-OFF; }
+        else if(v-B0<B1-v)lo2[i]=v+OFF; else hi2[i]=v-OFF;
+      });
+      lo=lo2; hi=hi2;
+      function near(v,i){
+        if(v[i]!==null)return [v[i]];
+        var p=i,q=i,c=[]; while(p>=0&&v[p]===null)p--; while(q<v.length&&v[q]===null)q++;
+        if(p>=0)c.push(v[p]); if(q<v.length)c.push(v[q]);
+        return c;
+      }
+      return function(l,s,e){
+        if(l<=B0+0.3||l>=B1-0.3)return true;
+        var n=0,m=0;
+        for(var i=Math.max(0,Math.round((s-A0)*4));i<Math.min(lo.length,Math.round((e-A0)*4));i++){
+          m++;
+          var a=near(lo,i), b=near(hi,i);
+          if(a.some(function(v){return Math.abs(l-v)<0.3;})||(a.length&&l<Math.min.apply(null,a))||
+             b.some(function(v){return Math.abs(l-v)<0.3;})||(b.length&&l>Math.max.apply(null,b)))n++;
+        }
+        return m>0&&n>=m*0.5;
+      };
+    }
+    var isOuter={h:envelope('h'),v:envelope('v')};
+
+    function scan(dir,fn){
+      var al=dir==='h'?'x':'y', cr=dir==='h'?'y':'x';
+      var B0=snap(dir==='h'?box.y0:box.x0,cr), B1=snap(dir==='h'?box.y1:box.x1,cr);
+      var A0=snap(dir==='h'?box.x0:box.y0,al), A1=snap(dir==='h'?box.x1:box.y1,al);
+      for(var l=B0;l<=B1+1e-6;l+=0.25)fn(l,A0,A1);
+    }
+
+    // ── 黒い太線の壁（筋かい等・既存のミライエ） ──
+    function bars(dir){
+      var hits=[];
+      scan(dir,function(l,A0,A1){
+        for(var s=A0-0.25;s+1<=A1+0.25+1e-6;s+=0.25){
+          var pr=profile(dir,l,s+0.12,s+0.88,0.2), run=0,bestRun=0,end=0,blk=0;
+          // 重心の円に隠れて見えない列(hid)は、両側が黒なら黒とみなしてつなぐ
+          pr.forEach(function(r,i){
+            if(r.s>=0.88&&r.q>=0.55){run++; if(run>bestRun){bestRun=run;end=i;}}
+            else if(r.hid&&run)run++; else run=0;
+          });
+          var th=bestRun/pitch, vis=0;
+          if(th<BAR_MIN_THICK||th>BAR_MAX_THICK)continue;
+          for(var i=end-bestRun+1;i<=end;i++)if(!pr[i].hid){blk+=pr[i].k;vis++;}
+          if(vis<2||blk/vis<0.55)continue;                 // 紺の線だけの塊を除く
+          var off=pr[end].o-(bestRun-1)/2;
+          // 両端の柱（灰色）がちょうど壁の端に来る位置ほど点が高い
+          var full=profile(dir,l,s+0.02,s+0.98,0.2), tot=0;
+          for(i=end-bestRun+1;i<=end;i++)tot+=full[i].q;
+          var ends=0;
+          [[s-0.05,s+0.05],[s+0.95,s+1.05]].forEach(function(e){
+            var pe=profile(dir,l,e[0],e[1],0.2); for(i=end-bestRun+1;i<=end;i++)ends+=pe[i].q;
+          });
+          hits.push({l:l,s:s,off:Math.abs(off),score:tot-ends-Math.abs(off)*0.5,t0:pr[end-bestRun+1].o,t1:pr[end].o});
+        }
+      });
+      hits.sort(function(a,b){return b.score-a.score;});
+      hits.forEach(function(h){
+        if(taken(dir,h.l,h.s))return;
+        // ◆印：壁の中央だけに灰色がある。壁の縁の灰色線は全長に出るので、端のほうとの差で見る
+        var al=dir==='h'?'x':'y', cr=dir==='h'?'y':'x', bc=Math.round(toPx(h.l,cr));
+        function grayIn(c0,c1){
+          var d=0,ar=0;
+          for(var o=h.t0;o<=h.t1;o++)for(var a=Math.round(toPx(h.s+c0,al));a<=toPx(h.s+c1,al);a++){
+            ar++; if(dir==='h'?at(dia,a,bc+o):at(dia,bc+o,a))d++;
+          }
+          return d/ar;
+        }
+        var mark=grayIn(0.42,0.58)-Math.max(grayIn(0.15,0.31),grayIn(0.69,0.85));
+        walls.push({dir:dir,kind:mark>0.15?'miraie':'brace',ext:isOuter[dir](h.l,h.s,h.s+1),line:h.l,from:h.s,to:h.s+1,mark:Math.round(mark*100)/100});
+      });
+    }
+    function taken(dir,l,s){
+      return walls.some(function(w){return w.dir===dir&&Math.abs(w.line-l)<0.3&&w.from<s+0.99&&w.to>s+0.01;});
+    }
+    bars('h'); bars('v');
+
+    // ── 普通の壁：白い帯の両脇を、途切れない灰色の線が挟んでいる ──
+    // 引戸は片側が欠けるか3本線、開口は破線になるので、この条件で落ちる
+    function plain(dir){
+      scan(dir,function(l,A0,A1){
+        for(var s=A0;s+1<=A1+1e-6;){
+          var r=!taken(dir,l,s)&&isPlain(dir,l,s);
+          if(r){ walls.push({dir:dir,kind:'plain',ext:isOuter[dir](l,s,s+1),line:l,from:s,to:s+1,e:r}); s+=1; }
+          else s+=0.25;
+        }
+      });
+    }
+    // 柱の記号（格子の交点を囲む小さな四角）らしさ。0〜1
+    function post(dir,l,a){
+      var cx=toPx(dir==='h'?a:l,'x'), cy=toPx(dir==='h'?l:a,'y'), best=0;
+      for(var r=Math.max(2,Math.round(pitch*0.045));r<=Math.ceil(pitch*0.10);r++)
+        for(var dx=-1;dx<=1;dx++)for(var dy=-1;dy<=1;dy++){
+          var x0=Math.round(cx)+dx, y0=Math.round(cy)+dy, c=0,t=0;
+          for(var k=-r;k<=r;k++)[[k,-r],[k,r],[-r,k],[r,k]].forEach(function(q){
+            var x=x0+q[0],y=y0+q[1]; if(at(line,x,y))return; t++; if(at(gray,x,y))c++;
+          });
+          if(t)best=Math.max(best,c/t);
+        }
+      return best;
+    }
+    function isPlain(dir,l,s){
+      var pr=profile(dir,l,s+CORE[0],s+CORE[1],WALL_REACH), R=(pr.length-1)/2, d, o;
+      function edge(sgn){ for(d=1;d<=R;d++)if(pr[R+sgn*d].g>=0.9)return d; return 0; }
+      var e1=edge(-1), e2=edge(1);
+      if(!e1||!e2)return null;
+      var th=(e1+e2)/pitch;
+      if(th<0.10||th>0.30)return null;
+      for(o=-e1+1;o<=e2-1;o++){ var q=pr[R+o]; if(q.p>=0&&q.p<0.88)return null; }
+      // 壁の外側は部屋。白い帯を挟んでもう1本線があるなら建具（引戸・折戸）とみなす
+      for(var sg=-1;sg<=1;sg+=2){
+        var e=sg<0?e1:e2, gap=0;
+        for(d=e+1;d<=R;d++){ var r=pr[R+sg*d]; if(r.p>=0.88)gap++; else if(gap&&r.g>=0.9)return null; }
+      }
+      // 壁の両端には柱がある。玄関の框など、柱の無いただの二重線を除く
+      var p0=post(dir,l,s), p1=post(dir,l,s+1);
+      if(p0+p1<1.2)return null;
+      return [e1/pitch,e2/pitch,p0,p1].map(function(v){return Math.round(v*100)/100;});
+    }
+    plain('h'); plain('v');
+    return walls;
+  }
+
+  // axis 'x' … X方向に効く壁（横向き）。基準線は上端で、壁の y 位置が M になる
+  function wallsForAxis(walls,axis,origin,grid,mod){
+    var dir=axis==='x'?'h':'v', cAx=axis==='x'?'y':'x';
+    var o=Math.round((origin-grid[cAx].o)/grid[cAx].p*4)/4;
+    return walls.filter(function(w){return w.dir===dir;})
+      .map(function(w){return {wall:w,m:Math.round((w.line-o)*mod*10)/10};});
+  }
+
+  // 実際の壁から n 枚を選び、|ΣM − nG| が小さい順に並べる。
+  // 判定値が同じなら、壁どうしが離れている組み合わせを上にする
+  function propose(cands,L,G,n,limit){
+    if(cands.length<n)return [];
+    var best={}, pick=[];
+    function dist(a,b){
+      var la=a.wall.line-b.wall.line, lo=a.wall.from-b.wall.from;
+      return Math.sqrt(la*la+lo*lo);
+    }
+    function done(){
+      var ms=pick.map(function(c){return c.m;}), sum=ms.reduce(function(a,b){return a+b;},0), gap=Infinity;
+      for(var i=0;i<n;i++)for(var j=i+1;j<n;j++)gap=Math.min(gap,dist(pick[i],pick[j]));
+      var key=ms.slice().sort(function(a,b){return a-b;}).join(',');
+      if(!best[key]||gap>best[key].gap)
+        best[key]={ms:ms.slice().sort(function(a,b){return a-b;}),diff:Math.abs(sum-n*G),gap:gap,walls:pick.map(function(c){return c.wall;})};
+    }
+    (function rec(s){
+      if(pick.length===n){done();return;}
+      for(var i=s;i<=cands.length-(n-pick.length);i++){pick.push(cands[i]);rec(i+1);pick.pop();}
+    })(0);
+    return Object.keys(best).map(function(k){var b=best[k];b.ok=b.diff<=L/3;return b;})
+      .sort(function(a,b){return (a.diff-b.diff)||(b.gap-a.gap);}).slice(0,limit||5);
+  }
+
+  root.MiraieWalls={detectWalls:detectWalls,wallsForAxis:wallsForAxis,propose:propose};
+  if(typeof module!=='undefined'&&module.exports)module.exports=root.MiraieWalls;
+})(typeof globalThis!=='undefined'?globalThis:this);
+</script>
+<script>
+// 壁認識と提案の画面（テスト版）。applyDims() の最後から onMiraieDims() が呼ばれる
+(function(){
+  var $=function(id){return document.getElementById(id);};
+  var cv=$('wlCv'), ctx=cv.getContext('2d'), W=window.MiraieWalls;
+  var cur=null, walls=[], key='', flip={}, sel={x:0,y:0}, props={x:[],y:[]}, view=1;
+  var COL={cand:'#1C8A3A',miraie:'#C2187A',brace:'#D9730D',off:'#9AA3AB',pick:'#1557C0'};
+
+  function usable(w,i){
+    var base=!w.ext&&(w.kind!=='brace'||$('wlBrace').checked);
+    return flip[i]?!base:base;
+  }
+  function rectOf(w){
+    var h=w.dir==='h', a=h?cur.grid.x:cur.grid.y, c=h?cur.grid.y:cur.grid.x, t=a.p*0.13, g=a.p*0.06;
+    var a0=a.o+w.from*a.p+g, len=(w.to-w.from)*a.p-2*g, b=c.o+w.line*c.p;
+    return h?{x:a0,y:b-t,w:len,h:2*t}:{x:b-t,y:a0,w:2*t,h:len};
+  }
+
+  window.onMiraieDims=function(s){
+    var k=[s.img.src.length,s.img.src.slice(-80),JSON.stringify(s.grid),JSON.stringify(s.box)].join('|');
+    if(!s.grid||!s.grid.x||!s.grid.y||!s.data){ window.onMiraieClear(); return; }
+    cur=s;
+    if(k!==key){
+      key=k; flip={};
+      walls=W.detectWalls({w:s.img.width,h:s.img.height,data:s.data},s.grid,s.box);
+    }
+    sel={x:0,y:0};
+    $('wallCard').style.display='';
+    refresh();
+  };
+  window.onMiraieClear=function(){ key=''; cur=null; walls=[]; $('wallCard').style.display='none'; };
+
+  function refresh(){
+    var n=window.MIRAIE.getN(), mod=window.MIRAIE.getModule(), d=cur.dims, plain=0;
+    walls.forEach(function(w){if(w.kind==='plain')plain++;});
+    var warn=$('wlWarn');
+    warn.style.display=plain<3?'':'none';
+    warn.textContent='普通の壁をほとんど見つけられませんでした。画像が拡大・縮小・圧縮（JPEG）されていると認識できません。元の図面をそのままスクリーンショットしたPNGで試してください。';
+
+    var html='';
+    [['x','X方向（横向きの壁）','上端',d.Lx,d.Gx,cur.box.y0],['y','Y方向（縦向きの壁）','左端',d.Ly,d.Gy,cur.box.x0]].forEach(function(c){
+      var ax=c[0], L=c[3], G=c[4], all=W.wallsForAxis(walls,ax,c[5],cur.grid,mod);
+      var cand=all.filter(function(e){return usable(e.wall,walls.indexOf(e.wall));});
+      props[ax]=(L>0&&G!=null)?W.propose(cand,L,G,n,5):[];
+      if(sel[ax]>=props[ax].length)sel[ax]=0;
+      html+='<div><h3>'+c[1]+'　M は'+c[2]+'から</h3>';
+      var ms=all.filter(function(e){return e.wall.kind==='miraie';}).map(function(e){return e.m;}).sort(function(a,b){return a-b;});
+      if(ms.length===n&&G!=null){
+        var df=Math.abs(ms.reduce(function(a,b){return a+b;},0)-n*G);
+        html+='<p class="wl-cur">図面のミライエ：'+ms.map(fmt).join(' ／ ')+'　判定値 '+fmt(df)+' mm '+(df<=L/3?'〇':'×')+'</p>';
+      }
+      html+='<p class="wl-cur">候補の壁 '+cand.length+' か所　L/3 = '+(L>0?fmt(L/3):'—')+' mm</p>';
+      if(!props[ax].length)html+='<p class="wl-cur">候補の壁が設置数 '+n+' に足りないため提案できません。</p>';
+      props[ax].forEach(function(p,i){
+        html+='<button type="button" class="wl-row" data-ax="'+ax+'" data-i="'+i+'" aria-pressed="'+(i===sel[ax])+'"><b>'+(i+1)+'. '+p.ms.map(fmt).join(' ／ ')+'</b>'
+          +'<span style="color:var(--'+(p.ok?'ok':'ng')+')">'+(p.ok?'〇':'×')+' '+fmt(p.diff)+' mm</span></button>';
+      });
+      html+='</div>';
+    });
+    $('wlCols').innerHTML=html;
+    $('wlApply').disabled=!props.x.length&&!props.y.length;
+    Array.prototype.forEach.call($('wlCols').querySelectorAll('.wl-row'),function(b){
+      b.onclick=function(){ sel[b.dataset.ax]=+b.dataset.i; refresh(); };
+    });
+    draw();
+  }
+  function fmt(v){return (Math.round(v*10)/10).toLocaleString('ja-JP');}
+
+  function draw(){
+    var im=cur.img; view=Math.max(1,Math.min(2,930/im.width));
+    cv.width=Math.round(im.width*view); cv.height=Math.round(im.height*view);
+    ctx.drawImage(im,0,0,cv.width,cv.height);
+    ctx.fillStyle='rgba(255,255,255,.45)'; ctx.fillRect(0,0,cv.width,cv.height);
+    walls.forEach(function(w,i){
+      var r=rectOf(w), ok=usable(w,i);
+      ctx.strokeStyle=!ok?(w.kind==='brace'&&!w.ext&&!flip[i]?COL.brace:COL.off):w.kind==='miraie'?COL.miraie:w.kind==='brace'?COL.brace:COL.cand;
+      ctx.lineWidth=ok?2.5:1.5;
+      ctx.setLineDash(ok?[]:[4,3]);
+      ctx.strokeRect(r.x*view,r.y*view,r.w*view,r.h*view);
+    });
+    ctx.setLineDash([]);
+    ['x','y'].forEach(function(ax){
+      var p=props[ax][sel[ax]]; if(!p)return;
+      p.walls.forEach(function(w){
+        var r=rectOf(w); ctx.fillStyle=COL.pick; ctx.fillRect(r.x*view,r.y*view,r.w*view,r.h*view);
+        ctx.fillStyle='#fff'; ctx.font='bold '+Math.round(r.w>r.h?r.h*view*0.95:r.w*view*0.95)+'px sans-serif';
+        ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('M',(r.x+r.w/2)*view,(r.y+r.h/2)*view);
+      });
+    });
+  }
+
+  cv.onclick=function(e){
+    if(!cur)return;
+    var b=cv.getBoundingClientRect(), x=(e.clientX-b.left)*cv.width/b.width/view, y=(e.clientY-b.top)*cv.height/b.height/view;
+    for(var i=0;i<walls.length;i++){
+      var r=rectOf(walls[i]);
+      if(x>=r.x-2&&x<=r.x+r.w+2&&y>=r.y-2&&y<=r.y+r.h+2){ flip[i]=!flip[i]; sel={x:0,y:0}; refresh(); return; }
+    }
+  };
+  $('wlBrace').onchange=function(){ sel={x:0,y:0}; refresh(); };
+  $('n').addEventListener('change',function(){ if(cur){ sel={x:0,y:0}; refresh(); } });
+  $('wlApply').onclick=function(){
+    var d={}; ['x','y'].forEach(function(ax){ var p=props[ax][sel[ax]]; if(p)d['m'+ax]=p.ms; });
+    window.MIRAIE.apply(d,true);
+  };
 })();
 </script>
 <script>
