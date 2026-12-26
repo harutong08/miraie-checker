@@ -53,6 +53,7 @@ input[type=number]{-moz-appearance:textfield}
 .btn:active{transform:scale(.985)}
 .btn:disabled{color:#A9B2B9;background:#F4F6F5;border-color:var(--rule);cursor:default;transform:none}
 .btn-sm{height:28px;padding:0 11px;font-size:12px}
+.copy-bar{display:flex;justify-content:flex-end;margin-bottom:16px}
 
 .guide{margin-top:18px;background:var(--blue-bg);border-radius:6px;padding:13px 16px;display:flex;align-items:baseline;justify-content:space-between;gap:14px;flex-wrap:wrap}
 .guide-t{font-size:13px;color:var(--blue)}
@@ -344,6 +345,10 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     </section>
   </div>
 
+  <div class="copy-bar">
+    <button class="btn" id="copyRes" type="button" disabled>計算結果をコピー</button>
+  </div>
+
   <section class="card">
     <h2>計算過程<span class="tag">数式</span></h2>
     <div class="w-blk" id="workN" style="margin-bottom:16px"></div>
@@ -500,8 +505,53 @@ canvas{display:block;max-width:100%;cursor:crosshair}
         +'</div>';
       work.innerHTML=wh;
     });
+    var r=window.MIRAIE&&window.MIRAIE.getResult();
+    document.getElementById('copyRes').disabled=!r||(r.x===null&&r.y===null);
     workCount();
   }
+
+  // 計算結果をメールやExcelに貼れる文章にする。入力値は丸めず、判定値は画面と同じ小数1桁で出す
+  function resultText(){
+    var n=parseInt(nSel.value,10), name=document.getElementById('recName').value.trim();
+    var full=function(v){return v.toLocaleString('ja-JP',{maximumFractionDigits:3});};
+    var t=['ミライエ設置位置計算（配置方法2）'];
+    if(name)t.push('案件名：'+name);
+    t.push('設置数：一方向 '+n+' 箇所');
+    [['x','Lx','Gx','X'],['y','Ly','Gy','Y']].forEach(function(c){
+      var L=num(c[1]), G=num(c[2]), sum=0, ms=[], i, v;
+      for(i=1;i<=n;i++){v=parseFloat(vals[c[0]]['m'+i]);if(!isNaN(v)){sum+=v;ms.push('M'+i+' = '+full(v));}}
+      t.push('');
+      if(L===null||L<=0||G===null||ms.length<n){t.push('【'+c[3]+'方向】未入力の項目があるため判定なし');return;}
+      var left=Math.abs(sum-G*n), right=L/3, ok=left<=right;
+      t.push('【'+c[3]+'方向】'+(ok?'〇 適合':'× 不適合'),
+        '建物全長 L = '+full(L)+' mm',
+        '重心位置寸法 G = '+full(G)+' mm',
+        '設置寸法 '+ms.join(' ／ ')+' mm',
+        '|ΣM − G×n| = '+fmt(left)+' mm '+(ok?'≦':'＞')+' L/3 = '+fmt(right)+' mm（'
+          +(ok?'余裕 '+fmt(right-left):'超過 '+fmt(left-right))+' mm）');
+    });
+    return t.join('\n');
+  }
+
+  document.getElementById('copyRes').addEventListener('click',function(){
+    var b=this, text=resultText();
+    function done(ok){
+      b.textContent=ok?'コピーしました':'コピーできませんでした';
+      clearTimeout(b._t);
+      b._t=setTimeout(function(){b.textContent='計算結果をコピー';},1800);
+    }
+    // クリップボードAPIが使えない・拒否された環境では、従来の方法でコピーする
+    function legacy(){
+      var a=document.createElement('textarea'), ok=false;
+      a.value=text; a.style.cssText='position:fixed;top:0;opacity:0';
+      document.body.appendChild(a); a.select();
+      try{ok=document.execCommand('copy');}catch(e){}
+      a.remove(); b.focus(); done(ok);
+    }
+    if(navigator.clipboard&&navigator.clipboard.writeText)
+      navigator.clipboard.writeText(text).then(function(){done(true);},legacy);
+    else legacy();
+  });
 
   function subsetsWithSum(K,n,target){
     var out=[];
