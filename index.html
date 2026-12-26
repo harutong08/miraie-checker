@@ -177,6 +177,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
 .b-latguard{background:#FBF3E4;color:#8A6417}
 .b-latfix{background:var(--blue-bg);color:var(--blue)}
 .b-lattice{background:var(--ok-bg);color:var(--ok)}
+.b-plan{background:var(--blue-bg);color:var(--blue)}
 .b-meas{background:var(--ng-bg);color:var(--ng)}
 .b-latdiff{background:var(--ng-bg);color:var(--ng)}
 .b-ocrcg{background:var(--blue-bg);color:var(--blue)}
@@ -266,7 +267,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
 
     <div class="drop" id="drop">
       <p>図面画像をここに貼り付け（Ctrl+V）</p>
-      <small>貼り付けると、鮮明化 → 縮尺・建物範囲・重心・寸法の順で自動処理します</small>
+      <small>寸法線がなくても、外周・重心・ミライエの位置を図面から読み取ります。寸法が書いてあれば数字を優先します</small>
     </div>
 
     <div id="stage" style="display:none">
@@ -308,12 +309,13 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     </div>
 
     <p class="hint">
+      <b>寸法線のない図面</b>は、図面そのものから読み取ります。外周は黄色い帯、ミライエは◆印の付いた黒い壁、重心は赤い印の中心から求め、水色のグリッド（1目盛り910mm）で寸法に直します。重心だけは印の位置を測った値なので、1画素ぶん（20〜30mm）ほどの誤差があります。重心の寸法線だけを書けば、その数字を使います。<br>
       画像を読み込むと、まず2段階の鮮明化（2倍拡大＋アンシャープ、計4倍）を行います。次に水色の通り芯グリッドを最小二乗で当てはめて、原点とピッチをサブピクセルで確定させます。寸法線を検出して端点を測り、数字を読み取ったうえで、読み取り値・実測値・格子上の値の3つを突き合わせて確定します。<br>
-      <b>図面に書かれている数字を優先して入力します。</b>読めなかった行だけ、建物寸法とミライエの位置は格子（既定910mmの1/4刻み）から、重心は赤い印から推定した値で穴埋めします。<br>
+      <b>図面に書かれている数字を優先して入力します。</b>読めなかった行だけ、建物寸法とミライエの位置は格子（既定910mmの1/4刻み）から、重心は寸法線の長さから推定した値で穴埋めします。<br>
       文字の位置は寸法線のそばを走査して自動で見つけるため、線と数字の間に余白がなくても、数字が線の下側にあっても読めます。<br>
       縮尺は水色グリッドの周期を自己相関で求めます（倍音を除いて基本周期だけを拾うため、線がぼやけていても大きくは外れません）。読み取った数字と画素スパンの比の中央値からも縮尺を割り出すので、グリッドの検出を外しても寸法がずれません。数字の読み取りは階調・拡大率・二値化を変えた複数の見え方で試し、一致するまで見え方を増やします。数字が読めなかった行だけ、モジュール格子（1/4刻み）から推定します。実測値と大きく食い違う行は赤で知らせます。<br>
       なお、これは画像処理による推定です。強い圧縮やぼけで数字そのものが判読できない画像では誤差が残ります。可能であれば元データに近い、圧縮の少ない画像を使ってください。<br>
-      輪郭強調（シャープ処理）は小さな数字の輪を壊すことがあるため、強調ありと強調なしの両方の見え方で読み、まとめて多数決します。重心のように格子から外れる寸法だけは別扱いで、赤い印の円環部分を最小二乗で円に当てはめて中心を求め、読み取った数字と突き合わせます。グリッドが検出できないときは「縮尺を2点で指定」を使ってください。
+      輪郭強調（シャープ処理）は小さな数字の輪を壊すことがあるため、強調ありと強調なしの両方の見え方で読み、まとめて多数決します。グリッドが検出できないときは「縮尺を2点で指定」を使ってください。
     </p>
   </section>
 
@@ -681,6 +683,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
 
   window.MIRAIE={
     getN:function(){return parseInt(nSel.value,10);},
+    setN:function(n){nSel.value=n;setGuideCount();build();},
     getState:function(){
       var n=parseInt(nSel.value,10), st={
         area:document.getElementById('area').value,
@@ -759,6 +762,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
   var cv=document.getElementById('cv'), ctx=cv.getContext('2d');
   var img=null, view=1, mode='rect', mmpp=null, gridPx=null;
   var geo={rect:null,cg:null,mx:[],my:[]}, drag=null, calib=[];
+  var plan=null, planUsed={x:false,y:false}, autoN=null, readJob=0;   // 寸法線なしの読み取り（readPlan）
 
   var fi=document.createElement('input');
   fi.type='file'; fi.accept='image/*'; fi.style.display='none';
@@ -768,6 +772,11 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     var im=new Image();
     im.onload=function(){
       if(window.onMiraieClear)window.onMiraieClear();   // 前の図面の壁と提案を消す
+      readJob++;                                        // 前の図面の数字読み取りが残っていれば打ち切る
+      if(autoN&&window.MIRAIE.getN()===autoN.val)window.MIRAIE.setN(autoN.prev);
+      autoN=null;
+      // 前の図面から入れた値を残すと、読み取りに失敗したとき取り違えるので空にする
+      if(lastApplied){ window.MIRAIE.clear(); lastApplied=null; }
       img=im; geo={rect:null,cg:null,mx:[],my:[]}; calib=[]; mode='rect';
       var maxW=Math.min(640,document.querySelector('.wrap').clientWidth-50);
       view=Math.min(1,maxW/im.width);
@@ -779,11 +788,12 @@ canvas{display:block;max-width:100%;cursor:crosshair}
       ctx.drawImage(img,0,0,cv.width,cv.height);
       setTimeout(function(){
         grabFull(); buildEnhanced();
-        detectGrid(); detectCentroid();
+        detectGrid(); detectCentroid(); readPlan();
         var ok=buildGeoResult();
         document.getElementById('ocrBox').innerHTML='';
         renderOcr(); setMode(ok?'mx':'rect'); draw();
         if(ok&&mmpp)readDims();
+        else showUnread();
       },50);
     };
     im.src=src;
@@ -817,12 +827,13 @@ canvas{display:block;max-width:100%;cursor:crosshair}
       return cen.length>=4?cen:null;
     }
     // 各グリッド線に格子番号を割り当て、原点とピッチを最小二乗で求める（鮮明な画像で高精度）
-    function fitLSQ(cen,k){
+    // hint には、もう片方の軸で求まった1目盛りの幅を渡せる（縦横とも同じモジュールなので等しい）
+    function fitLSQ(cen,k,hint){
       if(!cen)return null;
       var d=[],i;
       for(i=1;i<cen.length;i++)d.push(cen[i]-cen[i-1]);
       d.sort(function(a,b){return a-b;});
-      var med=d[d.length>>1];
+      var med=hint||d[d.length>>1];
       if(!(med>3))return null;
       var n=cen.length,sk=0,sv=0,skv=0,skk=0,idx;
       for(i=0;i<n;i++){
@@ -866,11 +877,18 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     var loPx=15, hiPx=Math.min(80,Math.floor(Math.min(s.w,s.h)/5));
     var lsqX=fitLSQ(centers(col,s.h),s.k), lsqY=fitLSQ(centers(row,s.w),s.k);
     var acX=fitAutocorr(col,s.k,loPx,hiPx), acY=fitAutocorr(row,s.k,loPx,hiPx);
+    // 残差の許容は1.5画素、ただし拡大された画像では1目盛りの5%まで認める
+    function clean(lsq){
+      return !!lsq&&lsq.n>=6&&lsq.res<Math.max(1.5,lsq.p/s.k*0.05);
+    }
+    // 片方の軸だけきれいに求まったときは、その目盛り幅でもう片方の線に番号を振り直す
+    if(clean(lsqX)&&!clean(lsqY))lsqY=fitLSQ(centers(row,s.w),s.k,lsqX.p/s.k)||lsqY;
+    else if(clean(lsqY)&&!clean(lsqX))lsqX=fitLSQ(centers(col,s.h),s.k,lsqY.p/s.k)||lsqX;
     function choose(lsq,ac){
       // LSQが多点・低残差できれいに求まっていれば、それを信頼する。
       // 自己相関は「倍音」（真のピッチの整数倍）を拾うことがあり、
       // 一致しないからといってLSQを疑うと、むしろ良い結果を捨てることになる
-      if(lsq&&lsq.n>=6&&lsq.res<1.5)return lsq;
+      if(clean(lsq))return lsq;
       if(ac)return ac;  // LSQがうまく求まらない（ぼけ・圧縮など）ときだけ自己相関を使う
       return lsq;
     }
@@ -1111,7 +1129,11 @@ canvas{display:block;max-width:100%;cursor:crosshair}
         calib=[]; setMode(geo.rect?'cg':'rect');
       }
     }
-    else if(mode==='cg'){ geo.cg=p; setMode('mx'); }
+    else if(mode==='cg'){
+      geo.cg=p; setMode('mx');
+      // 重心を印から測っている方向は、指定し直した位置で計算し直す
+      if(plan&&(planUsed.x||planUsed.y)){ cgInfo={mode:'manual',ring:0,r:0,res:null}; planCentroid(); mergePlan(); renderOcr(); applyDims(true); }
+    }
     else if(mode==='mx'){
       if(!R||!mmpp)return;
       if(geo.mx.length>=n)geo.mx=[];
@@ -1136,7 +1158,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
   document.getElementById('reset').onclick=function(){
     geo={rect:null,cg:null,mx:[],my:[]};calib=[];ocrRes=null;
     document.getElementById('ocrBox').innerHTML='';
-    detectCentroid();
+    detectCentroid(); readPlan();
     var ok=buildGeoResult(); renderOcr(); setMode(ok?'mx':'rect'); draw();
     if(ok&&mmpp)readDims();
   };
@@ -1147,7 +1169,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     // 実害は出にくいが、貼らずに終える場合は計算欄に前の図面の値が残り続けていた
     img=null; view=1; mode='rect'; mmpp=null; gridPx=null;
     geo={rect:null,cg:null,mx:[],my:[]}; drag=null; calib=[];
-    fullData=null; ocrRes=null; lastApplied=null;
+    fullData=null; ocrRes=null; lastApplied=null; plan=null; planUsed={x:false,y:false}; readJob++;
     enh=null; enhMild=null; SUP=1; fitA=null; fitB=0; gridFit=null; cgInfo=null;
     stage.style.display='none'; drop.style.display='block';
     document.getElementById('ocrBox').innerHTML='';
@@ -1190,7 +1212,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
       }
       // 寸法線もクリックも足りない分は、建物幅を等分した位置を仮に置く。
       // 空欄のままだと判定が走らないので、まず値を入れてから直してもらう
-      if(missing>0){
+      if(missing>0&&!planUsed[ax]){
         var L=(ax==='x')?d.Lx:d.Ly;
         if(L>0){
           var mod=window.MIRAIE.getModule();
@@ -1200,7 +1222,10 @@ canvas{display:block;max-width:100%;cursor:crosshair}
           }
         }
       }
-      return out.sort(function(a,b){return a-b;});
+      out.sort(function(a,b){return a-b;});
+      // 図面から読み取った方向では、見つからなかった分を仮の値で埋めずに空欄にする
+      while(out.length<n)out.push('');
+      return out;
     }
     d.mx=collect('x');
     d.my=collect('y');
@@ -1209,6 +1234,12 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     window.MIRAIE.apply(d,!silent);
     var dp=document.getElementById('diagPre');
     if(dp)dp.textContent=diagText();
+    var pn=document.getElementById('planNote');
+    if(pn){
+      var ns=planNotes(d);
+      pn.style.display=ns.length?'':'none';
+      pn.innerHTML=ns.join('<br>');
+    }
     // 壁の認識と提案（下の別スクリプト）。ここで失敗しても寸法の読み取り結果には影響させない
     if(window.onMiraieDims)try{
       window.onMiraieDims({img:img,data:fullData,grid:gridFit,dims:d,
@@ -1507,10 +1538,14 @@ canvas{display:block;max-width:100%;cursor:crosshair}
   // 幾何情報だけで先に結果を組み立てる（OCR前でも使える）
   function buildGeoResult(){
     var ord=orderLines(findLines());
-    if(!ord.h.length||!ord.v.length){ ocrRes=null; return null; }
+    if(!plan&&(!ord.h.length||!ord.v.length)){ ocrRes=null; return null; }
     if(enh){ ord.h.forEach(function(L){refineSpan(L,false);});
              ord.v.forEach(function(L){refineSpan(L,true);}); }
-    if(!autoExtent(ord)){ ocrRes=null; return null; }
+    if(plan){
+      ord={h:dimLines(ord.h,plan.y),v:dimLines(ord.v,plan.x)};
+      var full=window.MIRAIE.getN()+2, h0=ord.h.length>=full?ord.h[0]:plan.y, v0=ord.v.length>=full?ord.v[0]:plan.x;
+      geo.rect={x:h0.a,w:h0.span,y:v0.a,h:v0.span};
+    } else if(!autoExtent(ord)){ ocrRes=null; return null; }
     fitA=null; fitB=0;
     function row(L,vertical){
       var lat=latticeMM(L.span,vertical?'y':'x');
@@ -1524,6 +1559,118 @@ canvas{display:block;max-width:100%;cursor:crosshair}
             y:ord.h.map(function(L){return row(L,false);})};
     markCentroidRows();
     return ord;
+  }
+
+  // ── 寸法線のない図面の読み取り ──
+  // 外周は黄色い帯、ミライエは◆印の壁、重心は赤い印の中心から求める。
+  // 寸法線がそろっている方向では使わない（図面の数字を優先する方針は変えない）
+  function readPlan(){
+    plan=null; planUsed={x:false,y:false};
+    var g=gridFit, W=window.MiraieWalls, mod=window.MIRAIE.getModule();
+    // グリッド線を1本ずつ当てはめられた画像だけを対象にする（自己相関の代替値では位置が合わない）
+    if(!W||!fullData||!g||!g.x||!g.y||g.x.res==null||g.y.res==null||Math.abs(g.x.p-g.y.p)>g.x.p*0.03)return;
+    try{
+      var im={w:img.width,h:img.height,data:fullData}, o=W.detectOutline(im,g);
+      if(!o)return;
+      var walls=W.detectWalls(im,g,o);
+      function axis(ax,a,b,cells){
+        return {a:a,b:b,span:b-a,L:Math.round(cells*mod*10)/10,G:null,
+                M:W.wallsForAxis(walls,ax,a,g,mod).filter(function(e){return e.wall.kind==='miraie';})
+                   .map(function(e){return e.m;}).sort(function(p,q){return p-q;})};
+      }
+      // X方向に効く壁は横向きなので、X方向の寸法は画像の縦方向に測る
+      plan={x:axis('x',o.y0,o.y1,o.ny),y:axis('y',o.x0,o.x1,o.nx),weak:o.weak};
+      planCentroid();
+    }catch(e){ plan=null; if(window.console)console.warn('図面からの読み取りに失敗:',e); }
+  }
+  function planCentroid(){
+    var c=geo.cg, g=gridFit, mod=window.MIRAIE.getModule(), P=plan;
+    var inside=c&&c.x>P.y.a&&c.x<P.y.b&&c.y>P.x.a&&c.y<P.x.b;
+    P.x.G=inside?Math.round((c.y-P.x.a)/g.y.p*mod):null;
+    P.y.G=inside?Math.round((c.x-P.y.a)/g.x.p*mod):null;
+  }
+  // 敷地境界など寸法線でない直線を除く。寸法線は同じ基準線から何本も引かれるので、
+  // 始点のそろった組が必要な本数あればそれを、なければ建物の端から始まる線だけを残す
+  function dimLines(lines,P){
+    var best=[], px=(gridFit.x.p+gridFit.y.p)/2;
+    lines.forEach(function(l){
+      ['a','b'].forEach(function(e){
+        var t=lines.filter(function(m){return Math.abs(m[e]-l[e])<=4;});
+        if(t.length>best.length)best=t;
+      });
+    });
+    if(best.length>=window.MIRAIE.getN()+2)return best;
+    return lines.filter(function(l){return Math.abs(l.a-P.a)<px*0.15||Math.abs(l.b-P.b)<px*0.15;});
+  }
+  // 寸法線が足りない方向の行を、図面から読み取った値で組み立てる。書いてある数字は優先して使う
+  function mergePlan(){
+    if(!plan)return;
+    if(!ocrRes)ocrRes={x:[],y:[]};
+    var n=window.MIRAIE.getN();
+    ['x','y'].forEach(function(ax){
+      var P=plan[ax], arr=ocrRes[ax]||[], g=gridFit[ax==='x'?'y':'x'], mod=window.MIRAIE.getModule();
+      if(!planUsed[ax]&&arr.length>=n+2)return;
+      planUsed[ax]=true;
+      function made(role,v){
+        var len=v/mod*g.p;
+        return {role:role,value:v,geo:v,lat:null,imgAxis:ax==='x'?'y':'x',cands:[],ok:false,ocr:null,src:'plan',
+                votes:0,total:0,pos:0,a:P.a,b:P.a+len,span:len,isCg:role==='G'};
+      }
+      var L=null, G=null, ms=[], rest=P.M.slice();
+      arr.forEach(function(d){
+        if(d.src==='plan')return;
+        if(!d.raw)return;                                 // 数字を読めていない線は使わない
+        // 重心：印の位置に近い数字。小数点の読み落とし（318207 など）も桁を戻して照らす
+        var cg=null;
+        if(P.G!==null)Object.keys(d.raw).forEach(function(k){
+          [1,10,100].forEach(function(q){
+            var v=Math.round(parseFloat(k)/q*100)/100;
+            if(Math.abs(v-P.G)<=60&&Math.abs(d.span/g.p*mod-P.G)<=120&&(!cg||d.raw[k]>cg.n))cg={v:v,n:d.raw[k]};
+          });
+        });
+        var hit=d.ok?rest.indexOf(d.ocr):-1;
+        if(cg&&!G&&!(hit>=0&&onLattice(cg.v))){ d.role='G'; d.isCg=true; d.ocr=d.value=cg.v; d.ok=true; d.src='ocr'; G=d; return; }
+        if(!d.ok)return;
+        d.isCg=false; d.lat=latticeMM(d.span,d.imgAxis);
+        d.value=d.ocr; d.src=Math.abs(d.ocr-d.lat)<0.6?'lattice':'latfix';
+        if(d.src==='latfix'&&!d.unanimous)return;         // 格子と合わない弱い読み取りは誤読とみなす
+        if(!L&&Math.abs(d.value-P.L)<0.6){ d.role='L'; L=d; return; }
+        d.role='M'; ms.push(d); if(hit>=0)rest.splice(hit,1);
+      });
+      rest.forEach(function(v){ if(ms.length<Math.max(n,P.M.length))ms.push(made('M',v)); });
+      ocrRes[ax]=[L||made('L',P.L)].concat(G?[G]:P.G!==null?[made('G',P.G)]:[],ms);
+      if(ax==='x'){ geo.rect.y=P.a; geo.rect.h=P.span; } else { geo.rect.x=P.a; geo.rect.w=P.span; }
+    });
+    if(!planUsed.x&&!planUsed.y)return;
+    fitA=null; fitB=0;                                    // 縮尺は少ない数字からではなくグリッドで決める
+    // 図面のミライエが設置数より多いときは、設置数のほうを合わせる
+    var cx=plan.x.M.length, cy=plan.y.M.length;
+    if(planUsed.x&&planUsed.y&&cx===cy&&cx>n&&cx<=10){ autoN={prev:n,val:cx}; window.MIRAIE.setN(cx); }
+  }
+  function showUnread(){
+    ocrRes=null; geo.rect=null; setMode('rect'); draw();
+    document.getElementById('ocrBox').innerHTML='<div class="ocr"><h3 class="obad">図面を読み取れませんでした</h3>'
+      +'<p class="hint">寸法の数字も、水色のグリッドと建物の外周（黄色い帯）も見つかりません。JPEGではなく、図面を等倍でスクリーンショットしたPNGで試してください。「縮尺を2点で指定」と「外周を手動指定」で測ることもできます。</p></div>';
+  }
+  function showPlan(){ mergePlan(); renderOcr(); draw(); applyDims(true); }
+  // 図面から読み取った値について、確かめてほしい点を並べる
+  function planNotes(d){
+    var t=[], n=window.MIRAIE.getN(), tol=Math.ceil(mmpp);
+    if(plan.weak)t.push('外周の黄色い帯がはっきりしません。図の青い枠が建物の外周（壁芯）と合っているか確認してください。');
+    if(!geo.cg)t.push('赤い重心印が見つかりません。「重心を手動指定」で位置をクリックするか、G を直接入力してください。');
+    else if(cgInfo&&cgInfo.mode==='bbox')t.push('重心印の円がはっきりしないため、重心の誤差が大きい可能性があります。');
+    [['x','X',d.Lx,d.mx],['y','Y',d.Ly,d.my]].forEach(function(c){
+      if(!planUsed[c[0]])return;
+      var arr=ocrRes[c[0]], k=arr.filter(function(r){return r.role==='M';}).length, G=pick(c[0],'G');
+      if(k===0)t.push(c[1]+'方向：ミライエの壁（◆印）が見つかりません。M を入力するか、下の「壁の認識と配置の提案」から選んでください。');
+      else if(k!==n)t.push(c[1]+'方向：図面のミライエは '+k+' 箇所ですが、設置数は '+n+' 箇所です。'+(k>n?'基準線に近い順に入れています。':'足りない分は空欄です。'));
+      var m=c[3].filter(function(v){return v!=='';});
+      if(G&&G.src==='plan'&&m.length===n){
+        var df=Math.abs(m.reduce(function(a,b){return a+b;},0)-n*G.value);
+        if(Math.abs(df-c[2]/3)<=n*tol)t.push(c[1]+'方向：判定がぎりぎりです。重心の測定誤差（約±'+tol+'mm）で〇×が変わるので、重心の寸法を図面に書くか、G に正確な値を入れてください。');
+      }
+    });
+    return t;
   }
 
   // 「内側2」の行に重心寸法の印を付ける（値は図面の数字だけで決める。詳細は関数内コメント）
@@ -1556,6 +1703,9 @@ canvas{display:block;max-width:100%;cursor:crosshair}
         +'<p class="hint">「外周を手動指定」でドラッグしてから、クリックで計測してください。</p></div>';
       return;
     }
+    // 寸法線が1本もなければ数字の読み取りは要らない
+    if(plan&&!ord.h.length&&!ord.v.length){ showPlan(); return; }
+    var job=++readJob;
     draw();
     renderOcr();
 
@@ -1563,6 +1713,13 @@ canvas{display:block;max-width:100%;cursor:crosshair}
       +'<p class="hint">初回はOCRエンジンの読み込みに時間がかかります（通信が必要です）。</p></div>');
     try{ await ensureT(); }
     catch(e){
+      if(job!==readJob)return;
+      if(plan){
+        ocrRes={x:[],y:[]}; showPlan();
+        box.insertAdjacentHTML('afterbegin','<div class="ocr"><h3 class="obad">寸法の数字は読めませんでした（通信が必要です）</h3>'
+          +'<p class="hint">代わりに、図面の壁と重心印から読み取った値を入れています。</p></div>');
+        return;
+      }
       var el=document.getElementById('ocrLoad');
       if(el)el.innerHTML='<h3 class="obad">OCRエンジンを読み込めませんでした</h3>'
         +'<p class="hint">オフラインでは数字を読めません。下の値は線の実測値です。必要なら直接書き換えてください。</p>';
@@ -1579,6 +1736,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
 
     // 1回目：候補を集めるだけ。縮尺の当てにならない値で候補を絞らない
     async function scan(L,vertical,isCg,neighbors){
+      if(job!==readJob)return null;
       var b = findLabelBand(L,vertical,null,neighbors) ||
               (vertical ? {x0:L.p-17,y0:L.a,x1:L.p-1,y1:L.b}
                         : {x0:L.a,y0:L.p-16,x1:L.b,y1:L.p-2});
@@ -1599,6 +1757,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
                [base+2,1.0,'strict','sharp'],[base+2,1.0,'strict','mild']];
       var total=0;
       for(var t=0;t<VAR.length;t++){
+        if(job!==readJob)break;     // 画像のリセットや差し替えがあれば、残りは読まない
         var c=labelCanvas(b,VAR[t][1],VAR[t][0],vertical,VAR[t][2],VAR[t][3]);
         var r=await worker.recognize(c);
         var v=parseNum(r.data.text.trim());
@@ -1620,6 +1779,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
 
     var total=ord.v.length+ord.h.length, done=0, i, j;
     function prog(){
+      if(job!==readJob)return;
       done++;
       var el=document.getElementById('ocrLoad');
       if(el)el.innerHTML='<h3>数字を読み取り中… '+done+' / '+total+'</h3>';
@@ -1629,6 +1789,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     for(i=0;i<ord.v.length;i++){rawX.push(await scan(ord.v[i],true,i===cgX,nbX));prog();}
     for(j=0;j<ord.h.length;j++){rawY.push(await scan(ord.h[j],false,j===cgY,nbY));prog();}
     await worker.terminate();
+    if(job!==readJob)return;   // 読み取り中に別の図面へ切り替わった
 
     // 2回目：読み取れた数字から縮尺そのものを割り出す
     var all=rawX.concat(rawY), ratios=[];
@@ -1645,8 +1806,11 @@ canvas{display:block;max-width:100%;cursor:crosshair}
       est=ratios[ratios.length>>1];   // 中央値なので誤読が混ざっても引きずられない
     }
     var useMM = est!==null ? est : mmpp;
+    // 寸法線が数本しかない図面では中央値が当てにならないので、グリッドの縮尺を使う
+    if(plan&&Math.min(rawX.length,rawY.length)<window.MIRAIE.getN()+2)useMM=mmpp;
 
     function decide(d){
+      d.raw=d.cands;
       var votes={}, tot=d.total||4, k;
       // 小数点が読み落とされることがある（例：4,352.5 → 43525）。
       // 桁をずらした値も候補に加え、実測との照合で正しい位置を選べるようにする。
@@ -1688,6 +1852,9 @@ canvas{display:block;max-width:100%;cursor:crosshair}
       return d;
     }
     ocrRes={x:rawX.map(decide),y:rawY.map(decide)};
+    // 数字がほとんど読めず（1つだけなら誤読とみなす）、図面からも読み取れないなら、
+    // 拾った線は寸法線ではない。値を入れない
+    if(!plan&&ocrRes.x.concat(ocrRes.y).filter(function(d){return d.ok;}).length<2){ showUnread(); return; }
 
     calibrate();
     // 寸法線の端点は矢印や線の太さで両側に数px はみ出して測れるため、
@@ -1699,6 +1866,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     rebuildGrid();
     markCentroidRows();
     refineLattice();
+    mergePlan();
     renderOcr();
     draw();
     applyDims(true);
@@ -1791,19 +1959,23 @@ canvas{display:block;max-width:100%;cursor:crosshair}
     function opts(arr,sel){
       return arr.map(function(d,i){
         return '<option value="'+i+'"'+(i===sel?' selected':'')+'>'
-          +(i===0?'内側 1':'外側 '+(i+1))+'：'+d.value.toLocaleString('ja-JP')+' mm</option>';
+          +name1(d,i,arr)+'：'+d.value.toLocaleString('ja-JP')+' mm</option>';
       }).join('');
     }
-    function label(i){ return i===0?'内側 1':'外側 '+(i+1); }
+    // 図面から組み立てた行は役割の名前で、寸法線の行は並び順で呼ぶ
+    function name1(d,i,arr){
+      if(!d.role)return i===0?'内側 1':'外側 '+(i+1);
+      return d.role==='L'?'外周':d.role==='G'?'重心':'ミライエ '+(arr.slice(0,i+1).filter(function(e){return e.role==='M';}).length);
+    }
     function stack(arr,ax,name){
       if(!arr.length)return '<h4>'+name+'：寸法線を検出できませんでした</h4>';
-      var h='<h4>'+name+'（建物に近い順）</h4>';
+      var h='<h4>'+(planUsed[ax]?name.split('（')[0]+'（図面から読み取り）':name+'（建物に近い順）')+'</h4>';
       arr.forEach(function(d,i){
-        h+='<div class="orow"><span class="orank">'+(i===0?'内側 1':'外側 '+(i+1))+'</span><div class="oval">'
+        h+='<div class="orow"><span class="orank">'+name1(d,i,arr)+'</span><div class="oval">'
           +'<input type="number" step="0.01" data-ax="'+ax+'" data-i="'+i+'" value="'+d.value+'">'
-          +'<span class="omeas'+((d.ok&&Math.abs(d.geo-d.value)>Math.max(200,d.value*0.05))?' obad':'')+'">'
-            +'実測 '+Math.round(d.geo!=null?d.geo:measMM(d.span)).toLocaleString('ja-JP')+' mm</span>'
-          +'<span class="badge b-'+(d.src||'meas')+'">'+({lattice:'図面の数字（格子と一致）',latfix:'図面の数字（格子と不一致）',ocr:'図面の数字'+(d.votes>=d.total*0.9?'（読み取り一致）':''),latonly:'格子から推定',latguard:'格子から推定（弱い読み取りのため）',meas:'実測値'}[d.src||'meas'])+'</span>'
+          +(d.src==='plan'?'':'<span class="omeas'+((d.ok&&Math.abs(d.geo-d.value)>Math.max(200,d.value*0.05))?' obad':'')+'">'
+            +'実測 '+Math.round(d.geo!=null?d.geo:measMM(d.span)).toLocaleString('ja-JP')+' mm</span>')
+          +'<span class="badge b-'+(d.src||'meas')+'">'+({lattice:'図面の数字（格子と一致）',latfix:'図面の数字（格子と不一致）',ocr:'図面の数字'+(d.votes>=d.total*0.9?'（読み取り一致）':''),latonly:'格子から推定',latguard:'格子から推定（弱い読み取りのため）',meas:'実測値',plan:{L:'外周の壁から認識',G:'赤い印から実測（約±'+Math.ceil(mmpp)+'mm）',M:'◆印の壁から認識'}[d.role]}[d.src||'meas'])+'</span>'
           +(d.ocr!=null&&Math.abs(d.ocr-d.value)>0.5?'<span class="omeas obad">数字は '+d.ocr.toLocaleString('ja-JP')+'</span>':'')
           +d.cands.map(function(c){return '<button class="chip" type="button" data-ax="'+ax+'" data-i="'+i+'" data-v="'+c+'">'+c.toLocaleString('ja-JP')+'</button>';}).join('')
           +'</div></div>';
@@ -1813,9 +1985,10 @@ canvas{display:block;max-width:100%;cursor:crosshair}
       // isCg=trueを立てているので、値そのものは小数点を含む読み取り（図面の数字）を
       // 優先するようrefineLattice()側で処理される
       var lSel=0, gSel=Math.min(1,arr.length-1), avail=[], ai;
+      if(planUsed[ax]&&!(arr[1]&&arr[1].role==='G'))gSel=-1;   // 重心印が見つからなかった
       h+='<div class="oassign">'
         +'<div><label>建物寸法 L</label><select data-role="L" data-ax="'+ax+'">'+opts(arr,0)+'</select></div>'
-        +'<div><label>重心寸法 G</label><select data-role="G" data-ax="'+ax+'">'+opts(arr,gSel)+'</select></div>';
+        +'<div><label>重心寸法 G</label><select data-role="G" data-ax="'+ax+'">'+(gSel<0?'<option value="-1" selected>手動で指定</option>':'')+opts(arr,gSel)+'</select></div>';
       // ミライエに割り当てる行は、建物寸法(内側1)と重心を除いた残り。
       // 行数が足りない場合でも、余っている行から順に埋める
       // （以前は該当行がないと何も選ばれず「クリックで指定」に落ちて値が入らなかった）
@@ -1830,7 +2003,9 @@ canvas{display:block;max-width:100%;cursor:crosshair}
       return h;
     }
     box.innerHTML='<div class="ocr"><h3>読み取り結果</h3>'
-      +'<p class="hint" style="margin:0 0 4px">読み取った数字を計算欄にそのまま入れています。内側1が建物寸法、内側2が重心寸法、外側3以降をミライエの検討位置として割り当てます。読み取った数字と食い違う行は赤で表示するので、必要なら候補をクリックするか直接書き換えてください。</p>'
+      +(planUsed.x||planUsed.y?'<p class="hint" style="margin:0 0 4px">寸法線がそろっていない方向は、図面そのものから読み取りました（外周＝黄色い帯、重心＝赤い印、ミライエ＝◆印の壁）。図の青い枠と緑の十字が合っているか確認してください。</p>'
+        +'<p class="wl-warn" id="planNote" style="display:none"></p>'
+       :'<p class="hint" style="margin:0 0 4px">読み取った数字を計算欄にそのまま入れています。内側1が建物寸法、内側2が重心寸法、外側3以降をミライエの検討位置として割り当てます。読み取った数字と食い違う行は赤で表示するので、必要なら候補をクリックするか直接書き換えてください。</p>')
       +stack(ocrRes.x,'x','X方向（左右の寸法線）')
       +stack(ocrRes.y,'y','Y方向（上下の寸法線）')
       +'<details class="diag"><summary>診断情報（読み取りが合わないときはこれを見せてください）</summary>'
@@ -1866,6 +2041,7 @@ canvas{display:block;max-width:100%;cursor:crosshair}
             +f(window.MIRAIE.getModule()/((gridFit.x.p+gridFit.y.p)/2),1000)+' mm/px');
     } else t.push('格子 未検出');
     t.push('縮尺 scaleMM='+f(scaleMM(),1000)+'  補正 fitB='+f(fitB));
+    if(plan)t.push('図面から: '+['x','y'].map(function(a){return a.toUpperCase()+(planUsed[a]?'(使用)':'')+' L='+plan[a].L+' G='+plan[a].G+' M='+JSON.stringify(plan[a].M);}).join('  ')+(plan.weak?'  外周が不確か':''));
     if(geo.cg)t.push('重心(赤い印) x='+f(geo.cg.x)+' y='+f(geo.cg.y)
       +(cgInfo?('  検出='+cgInfo.mode+' 円環画素'+cgInfo.ring
         +(cgInfo.res!=null?' 残差'+f(cgInfo.res,1000)+'px':'')):''));
@@ -2299,7 +2475,56 @@ canvas{display:block;max-width:100%;cursor:crosshair}
       .sort(function(a,b){return (a.diff-b.diff)||(b.gap-a.gap);}).slice(0,limit||5);
   }
 
-  root.MiraieWalls={detectWalls:detectWalls,wallsForAxis:wallsForAxis,propose:propose};
+  // 建物の外形（壁芯）を図面そのものから求める。寸法線は使わない。
+  // 外部面材の黄色い帯は外壁芯の外側に、黒い太線の壁は壁芯の上に描かれる。
+  // 一番外側の帯を格子(1/4)に合わせる。帯が無い、または帯より外に壁があるときは weak とする
+  function detectOutline(im,grid){
+    var W=im.w,H=im.h,D=im.data,n=W*H,i, yel=new Uint8Array(n), blk=new Uint8Array(n), pitch=(grid.x.p+grid.y.p)/2;
+    for(i=0;i<n;i++){
+      var r=D[i*4],g=D[i*4+1],b=D[i*4+2];
+      if(r>165&&g>165&&b<110)yel[i]=1;
+      // 壁の芯には紺の通り芯が重なるので、紺も壁の一部として数える
+      if(Math.max(r,g,b)<70||(r<70&&g<70&&b>90&&b<215))blk[i]=1;
+    }
+    // dir 'v'：縦の帯を探して左右の端を、'h'：横の帯を探して上下の端を返す
+    function bands(m,dir,minLen,t0,t1){
+      var N=dir==='v'?W:H, M=dir==='v'?H:W, need=Math.round(pitch*minLen), runs=[], open=[], p,q;
+      // 各列(行)で need 以上続く区間を集め、隣の列と重なるものを1本の帯にまとめて太さを見る
+      for(p=0;p<N;p++){
+        var cur=[], s=-1;
+        for(q=0;q<=M;q++){
+          var on=q<M&&(dir==='v'?m[q*W+p]:m[p*W+q]);
+          if(on&&s<0)s=q;
+          if(!on&&s>=0){ if(q-s>=need)cur.push([s,q-1]); s=-1; }
+        }
+        var next=[];
+        cur.forEach(function(c){
+          var hit=null; open.forEach(function(o){ if(!hit&&o.b===p-1&&Math.min(o.q1,c[1])-Math.max(o.q0,c[0])>=need*0.8)hit=o; });
+          if(hit){ hit.b=p; hit.q0=c[0]; hit.q1=c[1]; if(next.indexOf(hit)<0)next.push(hit); }
+          else { hit={a:p,b:p,q0:c[0],q1:c[1]}; runs.push(hit); next.push(hit); }
+        });
+        open=next;
+      }
+      return runs.filter(function(o){ var t=(o.b-o.a+1)/pitch; return t>=t0&&t<=t1; });
+    }
+    function side(dir,ax){
+      var OFF=0.19, f=grid[ax];
+      function idx(o){ return ((o.a+o.b)/2-f.o)/f.p; }
+      function snap(v){ return Math.round(v*4)/4; }
+      var y=bands(yel,dir,0.4,0.02,0.16).map(idx), k=bands(blk,dir,0.6,0.10,0.26).map(idx);
+      function ends(a,off){ return a.length?[snap(Math.min.apply(null,a)+off),snap(Math.max.apply(null,a)-off)]:null; }
+      var ey=ends(y,OFF), ek=ends(k,0);
+      if(!ey&&!ek)return null;
+      var lo=Math.min(ey?ey[0]:Infinity,ek?ek[0]:Infinity), hi=Math.max(ey?ey[1]:-Infinity,ek?ek[1]:-Infinity);
+      return {lo:lo,hi:hi,weak:!ey||(!!ek&&(ek[0]<ey[0]||ek[1]>ey[1]))};
+    }
+    var sx=side('v','x'), sy=side('h','y');
+    if(!sx||!sy||sx.hi-sx.lo<2||sy.hi-sy.lo<2)return null;
+    return {x0:grid.x.o+sx.lo*grid.x.p,x1:grid.x.o+sx.hi*grid.x.p,y0:grid.y.o+sy.lo*grid.y.p,y1:grid.y.o+sy.hi*grid.y.p,
+            nx:sx.hi-sx.lo,ny:sy.hi-sy.lo,weak:sx.weak||sy.weak};
+  }
+
+  root.MiraieWalls={detectWalls:detectWalls,detectOutline:detectOutline,wallsForAxis:wallsForAxis,propose:propose};
   if(typeof module!=='undefined'&&module.exports)module.exports=root.MiraieWalls;
 })(typeof globalThis!=='undefined'?globalThis:this);
 </script>
